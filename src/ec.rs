@@ -44,7 +44,7 @@ impl Curve for P224 {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Point<T> {
     Infinity,
     Affine { x: T, y: T },
@@ -70,6 +70,15 @@ pub struct CurvePoint<'a, C, T> {
     curve: &'a C,
 }
 
+impl<'a, C, T> std::fmt::Debug for CurvePoint<'a, C, T>
+where
+    T: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.point.fmt(f)
+    }
+}
+
 impl<'a, C, T> CurvePoint<'a, C, T> {
     pub fn point_on_infinity(curve: &'a C) -> Self {
         Self {
@@ -83,7 +92,36 @@ impl<'a, C> CurvePoint<'a, C, U256>
 where
     C: Curve<FieldElementType = U256>,
 {
-    fn scalar_mul(&self, k: &U256) -> Self {
+    /// The curve generator `G` as a point bound to `curve`.
+    pub fn generator(curve: &'a C) -> Self {
+        Self {
+            point: Point::Affine {
+                x: C::G.0,
+                y: C::G.1,
+            },
+            curve,
+        }
+    }
+
+    /// Builds an affine point from raw coordinates. The caller is responsible
+    /// for validating it (see the protocol layer's `validate_point`) before
+    /// trusting a point that came from outside.
+    pub fn affine(curve: &'a C, x: U256, y: U256) -> Self {
+        Self {
+            point: Point::Affine { x, y },
+            curve,
+        }
+    }
+
+    /// x-coordinate of an affine point, or `None` for the point at infinity.
+    pub fn x(&self) -> Option<U256> {
+        match self.point {
+            Point::Affine { x, .. } => Some(x),
+            Point::Infinity => None,
+        }
+    }
+
+    pub fn scalar_mul(&self, k: &U256) -> Self {
         // right-to-left double-and-add (variable time!)
         let mut result = Self::point_on_infinity(self.curve);
         let mut addend = self.clone();
@@ -293,6 +331,87 @@ mod tests {
         // a == -3 mod p, as specified for the NIST curves
         assert!(P224::A == U256::from(3u8).neg_mod(&P224::P));
         assert!(is_on_curve(&g()), "generator must satisfy curve equation");
+    }
+
+    /// `base^exp mod modulus`, used by the Miller-Rabin self-test below.
+    fn modpow(base: U256, exp: &U256, modulus: U256) -> U256 {
+        use crypto_bigint::Odd;
+        use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
+        let params = FixedMontyParams::new(Odd::new(modulus).expect("odd modulus"));
+        FixedMontyForm::new(&base, &params).pow(exp).retrieve()
+    }
+
+    /// Deterministic Miller-Rabin with the first twelve primes as witnesses —
+    /// enough to flag a one-character transcription error that turned a prime
+    /// constant into a composite.
+    fn is_probable_prime(n: U256) -> bool {
+        let two = U256::from_u64(2);
+        if n == two {
+            return true;
+        }
+        if !n.bit_vartime(0) {
+            return false; // even
+        }
+        let one = U256::ONE;
+        let n_minus_1 = n.wrapping_sub(&one);
+        let s = n_minus_1.trailing_zeros();
+        let d = n_minus_1.shr_vartime(s);
+
+        for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            let a = U256::from_u64(a);
+            if a >= n {
+                continue;
+            }
+            let mut x = modpow(a, &d, n);
+            if x == one || x == n_minus_1 {
+                continue;
+            }
+            let mut witnessed_composite = true;
+            for _ in 0..s.saturating_sub(1) {
+                x = modpow(x, &two, n);
+                if x == n_minus_1 {
+                    witnessed_composite = false;
+                    break;
+                }
+            }
+            if witnessed_composite {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn p224_constants_pass_self_test() {
+        // p = 2^224 - 2^96 + 1, computed independently of the hard-coded hex.
+        let two_224 = U256::ONE.shl_vartime(224);
+        let two_96 = U256::ONE.shl_vartime(96);
+        let p_formula = two_224.wrapping_sub(&two_96).wrapping_add(&U256::ONE);
+        assert!(p_formula == *P224::P, "p != 2^224 - 2^96 + 1");
+
+        // a = p - 3.
+        assert!(P224::A == P224::P.wrapping_sub(&U256::from_u64(3)));
+
+        // bitlen(p) == bitlen(n) == 224.
+        assert_eq!(P224::P.bits_vartime(), 224);
+        assert_eq!(P224::N.bits_vartime(), 224);
+
+        // Nonsingular curve: discriminant 4a^3 + 27b^2 != 0 (mod p).
+        let p = &P224::P;
+        let a3 = P224::A.square_mod(p).mul_mod(&P224::A, p);
+        let four_a3 = a3.mul_mod(&U256::from_u64(4), p);
+        let b2 = P224::B.square_mod(p);
+        let twentyseven_b2 = b2.mul_mod(&U256::from_u64(27), p);
+        let disc = four_a3.add_mod(&twentyseven_b2, p);
+        assert!(disc != U256::ZERO, "curve is singular");
+
+        // p and n are prime.
+        assert!(is_probable_prime(*P224::P), "p must be prime");
+        assert!(is_probable_prime(*P224::N), "n must be prime");
+
+        // G on the curve and of order n.
+        assert!(is_on_curve(&g()));
+        assert!(g() * *P224::N == o(), "n*G must be the identity");
     }
 
     #[test]
