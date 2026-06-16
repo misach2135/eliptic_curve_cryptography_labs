@@ -4,7 +4,7 @@ use std::{
     ops::{Mul, Neg},
 };
 
-use crypto_bigint::{ConstOne, ConstZero, NonZero, U256};
+use crypto_bigint::{ConstOne, ConstZero, NonZero, RandomMod, U256};
 
 // Point in affine form
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +394,49 @@ pub trait WeierstrassCurve<T> {
     const G: ProjectivePoint<T>;
     /// Order of the generator `G`.
     const N: NonZero<T>;
+}
+
+/// NIST P-256 (`secp256r1`): `y^2 = x^3 - 3x + b` over `F_p`,
+/// `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
+///
+/// Used as the default working curve for the ECDH, directed-encryption and
+/// ECDSA primitives in the sibling modules.
+pub struct NistP256;
+
+impl WeierstrassCurve<U256> for NistP256 {
+    const P: NonZero<U256> = NonZero::<U256>::from_be_hex(
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+    );
+    const A: U256 =
+        U256::from_be_hex("ffffffff00000001000000000000000000000000fffffffffffffffffffffffc");
+    const B: NonZero<U256> = NonZero::<U256>::from_be_hex(
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+    );
+    const G: ProjectivePoint<U256> = ProjectivePoint {
+        x: U256::from_be_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+        y: U256::from_be_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        z: U256::ONE,
+    };
+    const N: NonZero<U256> = NonZero::<U256>::from_be_hex(
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+    );
+}
+
+/// Draws a cryptographically secure random scalar `d` uniformly from
+/// `{2, ..., n-1}`, where `n` is the order of the curve generator.
+///
+/// This is the building block for every private-key / ephemeral-key generation
+/// in the cryptographic schemes built on top of this module.
+pub fn random_scalar<C: WeierstrassCurve<U256>>() -> U256 {
+    let mut rng = rand::rng();
+    loop {
+        // `random_mod_vartime` returns a value in `[0, n)`; reject `0` and `1`
+        // so the result lands in `{2, ..., n-1}`.
+        let d = U256::random_mod_vartime(&mut rng, &C::N);
+        if d > U256::ONE {
+            return d;
+        }
+    }
 }
 
 #[cfg(test)]
