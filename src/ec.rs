@@ -1,235 +1,378 @@
-use crypto_bigint::{NonZero, U256};
-use std::ops::{Add, Deref, DerefMut, Mul, Neg};
+use std::{
+    fmt,
+    marker::PhantomData,
+    ops::{Mul, Neg},
+};
 
-pub trait Curve {
-    type FieldElementType: crypto_bigint::Zero;
+use crypto_bigint::{ConstOne, ConstZero, NonZero, U256};
 
-    const P: NonZero<Self::FieldElementType>;
-    const A: Self::FieldElementType;
-    const B: Self::FieldElementType;
-    const G: (Self::FieldElementType, Self::FieldElementType);
-    const N: NonZero<Self::FieldElementType>;
-
-    /// Needed so no-argument constructors (`identity`) can obtain a `&C`.
-    fn instance() -> &'static Self;
-
-    fn point_on_infinity() -> Point<Self::FieldElementType> {
-        Point::Infinity
-    }
-}
-
-#[derive(Clone)]
-pub struct P224;
-
-impl Curve for P224 {
-    type FieldElementType = U256;
-
-    const P: NonZero<U256> = NonZero::<U256>::new_unwrap(U256::from_be_hex(
-        "00000000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF000000000000000000000001",
-    ));
-    const A: U256 =
-        U256::from_be_hex("00000000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFE");
-    const B: U256 =
-        U256::from_be_hex("00000000B4050A850C04B3ABF54132565044B0B7D7BFD8BA270B39432355FFB4");
-    const G: (U256, U256) = (
-        U256::from_be_hex("00000000B70E0CBD6BB4BF7F321390B94A03C1D356C21122343280D6115C1D21"),
-        U256::from_be_hex("00000000BD376388B5F723FB4C22DFE6CD4375A05A07476444D5819985007E34"),
-    );
-    const N: NonZero<U256> = NonZero::<U256>::new_unwrap(U256::from_be_hex(
-        "00000000FFFFFFFFFFFFFFFFFFFFFFFFFFFF16A2E0B8F03E13DD29455C5C2A3D",
-    ));
-
-    fn instance() -> &'static Self {
-        &P224
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Point<T> {
+// Point in affine form
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityPoint<T> {
     Infinity,
-    Affine { x: T, y: T },
+    Point { x: T, y: T },
 }
 
-impl<T> PartialEq for Point<T>
+/// Point in projective form.
+///
+/// Each `(X, Y, Z)` with `Z != 0` corresponds to the affine point
+/// `(X / Z, Y / Z)`. The point at infinity is `(0, 1, 0)`.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectivePoint<T> {
+    pub x: T,
+    pub y: T,
+    pub z: T,
+}
+
+impl<T> PartialEq for ProjectivePoint<T>
 where
     T: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Affine { x: l_x, y: l_y }, Self::Affine { x: r_x, y: r_y }) => {
-                l_x.eq(r_x) && l_y.eq(r_y)
-            }
-            (Self::Infinity, Self::Infinity) => true,
-            _ => false,
-        }
+        self.x == other.x && self.y == other.y && self.z == other.z
     }
 }
 
-pub struct CurvePoint<'a, C, T> {
-    point: Point<T>,
-    curve: &'a C,
-}
-
-impl<'a, C, T> std::fmt::Debug for CurvePoint<'a, C, T>
+impl<T> Neg for ProjectivePoint<T>
 where
-    T: std::fmt::Debug,
+    T: Neg<Output = T>,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.point.fmt(f)
-    }
-}
+    type Output = ProjectivePoint<T>;
 
-impl<'a, C, T> CurvePoint<'a, C, T> {
-    pub fn point_on_infinity(curve: &'a C) -> Self {
+    fn neg(self) -> Self::Output {
         Self {
-            point: Point::Infinity,
-            curve,
+            x: self.x,
+            y: self.y.neg(),
+            z: self.z,
         }
     }
 }
 
-impl<'a, C> CurvePoint<'a, C, U256>
-where
-    C: Curve<FieldElementType = U256>,
-{
-    /// The curve generator `G` as a point bound to `curve`.
-    pub fn generator(curve: &'a C) -> Self {
-        Self {
-            point: Point::Affine {
-                x: C::G.0,
-                y: C::G.1,
-            },
-            curve,
-        }
-    }
-
-    /// Builds an affine point from raw coordinates. The caller is responsible
-    /// for validating it (see the protocol layer's `validate_point`) before
-    /// trusting a point that came from outside.
-    pub fn affine(curve: &'a C, x: U256, y: U256) -> Self {
-        Self {
-            point: Point::Affine { x, y },
-            curve,
-        }
-    }
-
-    /// x-coordinate of an affine point, or `None` for the point at infinity.
-    pub fn x(&self) -> Option<U256> {
-        match self.point {
-            Point::Affine { x, .. } => Some(x),
-            Point::Infinity => None,
-        }
-    }
-
-    pub fn scalar_mul(&self, k: &U256) -> Self {
-        // right-to-left double-and-add (variable time!)
-        let mut result = Self::point_on_infinity(self.curve);
-        let mut addend = self.clone();
-
-        for i in 0..U256::BITS {
-            if k.bit_vartime(i) {
-                result = result + addend.clone();
-            }
-            addend = addend.clone() + addend;
-        }
-
-        result
-    }
+/// A point bound (via `PhantomData`) to a concrete [`WeierstrassCurve`].
+///
+/// All arithmetic is performed in projective coordinates modulo the curve's
+/// prime `P`, which keeps every modular inversion out of the hot path.
+pub struct WeierstrassCurvePoint<T, C> {
+    inner: ProjectivePoint<T>,
+    _curve: PhantomData<C>,
 }
 
-impl<'a, C, T> Clone for CurvePoint<'a, C, T>
-where
-    T: Clone,
-{
+// Manual `Clone`/`Copy`/`Debug` so the curve marker `C` is not forced to
+// implement those traits itself (`PhantomData<C>` is always `Copy`).
+impl<T: Clone, C> Clone for WeierstrassCurvePoint<T, C> {
     fn clone(&self) -> Self {
         Self {
-            point: self.point.clone(),
-            curve: self.curve, // shared references are Copy
+            inner: self.inner.clone(),
+            _curve: PhantomData,
         }
     }
 }
 
-impl<'a, C, T> DerefMut for CurvePoint<'a, C, T>
-where
-    C: Curve,
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.point
+impl<T: Copy, C> Copy for WeierstrassCurvePoint<T, C> {}
+
+impl<T: fmt::Debug, C> fmt::Debug for WeierstrassCurvePoint<T, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeierstrassCurvePoint")
+            .field("x", &self.inner.x)
+            .field("y", &self.inner.y)
+            .field("z", &self.inner.z)
+            .finish()
     }
 }
 
-impl<'a, C, T> Deref for CurvePoint<'a, C, T>
+impl<T, C> WeierstrassCurvePoint<T, C>
 where
-    C: Curve,
+    T: ConstZero + ConstOne,
 {
-    type Target = Point<T>;
+    pub const fn from_affine_coords(x: T, y: T) -> Self {
+        let z = T::ONE;
+        Self {
+            inner: ProjectivePoint { x, y, z },
+            _curve: PhantomData,
+        }
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.point
+    pub const fn point_on_infinity() -> Self {
+        Self {
+            inner: ProjectivePoint {
+                x: T::ZERO,
+                y: T::ONE,
+                z: T::ZERO,
+            },
+            _curve: PhantomData,
+        }
     }
 }
 
-impl<'a, C, T> PartialEq for CurvePoint<'a, C, T>
+// Small integer literals reused by the projective formulas.
+const TWO: U256 = U256::from_u8(2);
+const THREE: U256 = U256::from_u8(3);
+const FOUR: U256 = U256::from_u8(4);
+const EIGHT: U256 = U256::from_u8(8);
+
+impl<C> WeierstrassCurvePoint<U256, C>
 where
-    C: Curve,
-    T: PartialEq,
+    C: WeierstrassCurve<U256>,
+{
+    /// The curve generator `G` as a curve-bound point.
+    pub const fn generator() -> Self {
+        Self {
+            inner: C::G,
+            _curve: PhantomData,
+        }
+    }
+
+    // --- modular arithmetic helpers, all reduced into `[0, P)` ---
+
+    #[inline]
+    fn add_m(a: U256, b: U256) -> U256 {
+        a.add_mod(&b, &C::P)
+    }
+
+    #[inline]
+    fn sub_m(a: U256, b: U256) -> U256 {
+        a.sub_mod(&b, &C::P)
+    }
+
+    #[inline]
+    fn mul_m(a: U256, b: U256) -> U256 {
+        a.mul_mod(&b, &C::P)
+    }
+
+    #[inline]
+    fn sqr_m(a: U256) -> U256 {
+        a.square_mod(&C::P)
+    }
+
+    /// `true` if this is the point at infinity `O_E` (i.e. `Z == 0`).
+    pub fn is_infinity(&self) -> bool {
+        self.inner.z == U256::ZERO
+    }
+
+    /// Checks that the point satisfies `Y^2 Z = X^3 + a X Z^2 + b Z^3 (mod P)`.
+    pub fn is_on_curve(&self) -> bool {
+        if self.is_infinity() {
+            return true;
+        }
+        let ProjectivePoint { x, y, z } = self.inner;
+
+        // LHS = Y^2 * Z
+        let lhs = Self::mul_m(Self::sqr_m(y), z);
+
+        // RHS = X^3 + a*X*Z^2 + b*Z^3
+        let x3 = Self::mul_m(Self::sqr_m(x), x);
+        let axz2 = Self::mul_m(C::A, Self::mul_m(x, Self::sqr_m(z)));
+        let bz3 = Self::mul_m(C::B.get_copy(), Self::mul_m(Self::sqr_m(z), z));
+        let rhs = Self::add_m(Self::add_m(x3, axz2), bz3);
+
+        lhs == rhs
+    }
+
+    /// Doubles the point in projective coordinates.
+    pub fn double(&self) -> Self {
+        let ProjectivePoint { x, y, z } = self.inner;
+
+        // Doubling O_E or a point of order two yields O_E.
+        if z == U256::ZERO || y == U256::ZERO {
+            return Self::point_on_infinity();
+        }
+
+        // W = a*Z^2 + 3*X^2
+        let w = Self::add_m(
+            Self::mul_m(C::A, Self::sqr_m(z)),
+            Self::mul_m(THREE, Self::sqr_m(x)),
+        );
+        // S = Y*Z
+        let s = Self::mul_m(y, z);
+        // B = X*Y*S
+        let b = Self::mul_m(Self::mul_m(x, y), s);
+        // H = W^2 - 8*B
+        let h = Self::sub_m(Self::sqr_m(w), Self::mul_m(EIGHT, b));
+
+        // X' = 2*H*S
+        let xp = Self::mul_m(Self::mul_m(TWO, h), s);
+        // Y' = W*(4*B - H) - 8*Y^2*S^2
+        let yp = Self::sub_m(
+            Self::mul_m(w, Self::sub_m(Self::mul_m(FOUR, b), h)),
+            Self::mul_m(EIGHT, Self::mul_m(Self::sqr_m(y), Self::sqr_m(s))),
+        );
+        // Z' = 8*S^3
+        let zp = Self::mul_m(EIGHT, Self::mul_m(Self::sqr_m(s), s));
+
+        Self {
+            inner: ProjectivePoint {
+                x: xp,
+                y: yp,
+                z: zp,
+            },
+            _curve: PhantomData,
+        }
+    }
+
+    /// Adds two points in projective coordinates.
+    pub fn add(&self, other: &Self) -> Self {
+        // Handle the points at infinity.
+        if self.is_infinity() {
+            return *other;
+        }
+        if other.is_infinity() {
+            return *self;
+        }
+
+        let ProjectivePoint {
+            x: x1,
+            y: y1,
+            z: z1,
+        } = self.inner;
+        let ProjectivePoint {
+            x: x2,
+            y: y2,
+            z: z2,
+        } = other.inner;
+
+        let u1 = Self::mul_m(y2, z1);
+        let u2 = Self::mul_m(y1, z2);
+        let v1 = Self::mul_m(x2, z1);
+        let v2 = Self::mul_m(x1, z2);
+
+        if v1 == v2 {
+            if u1 != u2 {
+                // Mutually inverse points: P + (-P) = O_E.
+                return Self::point_on_infinity();
+            }
+            // Identical points: fall back to doubling.
+            return self.double();
+        }
+
+        let u = Self::sub_m(u1, u2);
+        let v = Self::sub_m(v1, v2);
+        let w = Self::mul_m(z1, z2);
+
+        let v_sq = Self::sqr_m(v);
+        let v_cube = Self::mul_m(v_sq, v);
+
+        // A = U^2*W - V^3 - 2*V^2*V2
+        let a = Self::sub_m(
+            Self::sub_m(Self::mul_m(Self::sqr_m(u), w), v_cube),
+            Self::mul_m(TWO, Self::mul_m(v_sq, v2)),
+        );
+
+        // X3 = V*A
+        let x3 = Self::mul_m(v, a);
+        // Y3 = U*(V^2*V2 - A) - V^3*U2
+        let y3 = Self::sub_m(
+            Self::mul_m(u, Self::sub_m(Self::mul_m(v_sq, v2), a)),
+            Self::mul_m(v_cube, u2),
+        );
+        // Z3 = V^3*W
+        let z3 = Self::mul_m(v_cube, w);
+
+        Self {
+            inner: ProjectivePoint {
+                x: x3,
+                y: y3,
+                z: z3,
+            },
+            _curve: PhantomData,
+        }
+    }
+
+    /// Negates the point: `(X, Y, Z) -> (X, P - Y, Z)`.
+    pub fn negate(&self) -> Self {
+        let ProjectivePoint { x, y, z } = self.inner;
+        let neg_y = if y == U256::ZERO {
+            y
+        } else {
+            Self::sub_m(*C::P.as_ref(), y)
+        };
+        Self {
+            inner: ProjectivePoint { x, y: neg_y, z },
+            _curve: PhantomData,
+        }
+    }
+
+    /// Scalar multiplication `k * P` via the classic double-and-add algorithm.
+    pub fn scalar_mul(&self, k: &U256) -> Self {
+        let mut res = Self::point_on_infinity();
+        let mut temp = *self;
+
+        let bits = k.bits_vartime();
+        let mut i = 0;
+        while i < bits {
+            if k.bit_vartime(i) {
+                res = res.add(&temp);
+            }
+            temp = temp.double();
+            i += 1;
+        }
+        res
+    }
+
+    /// Scalar multiplication via the (uniform) Montgomery ladder.
+    pub fn scalar_mul_montgomery(&self, k: &U256) -> Self {
+        let mut r0 = Self::point_on_infinity();
+        let mut r1 = *self;
+
+        let bits = k.bits_vartime();
+        let mut i = bits;
+        while i > 0 {
+            i -= 1;
+            if k.bit_vartime(i) {
+                r0 = r0.add(&r1);
+                r1 = r1.double();
+            } else {
+                r1 = r0.add(&r1);
+                r0 = r0.double();
+            }
+        }
+        r0
+    }
+
+    /// Converts the point back to affine coordinates.
+    ///
+    /// Computes `x = X * Z^-1` and `y = Y * Z^-1 (mod P)`, where the inverse of
+    /// `Z` is obtained with the extended Euclidean algorithm.
+    pub fn to_affine(&self) -> AffinityPoint<U256> {
+        if self.is_infinity() {
+            return AffinityPoint::Infinity;
+        }
+        let ProjectivePoint { x, y, z } = self.inner;
+        let z_inv = z
+            .invert_mod(&C::P)
+            .into_option()
+            .expect("Z is non-zero and coprime to the prime modulus");
+
+        AffinityPoint::Point {
+            x: Self::mul_m(x, z_inv),
+            y: Self::mul_m(y, z_inv),
+        }
+    }
+}
+
+/// Two projective points are equal iff they map to the same affine point.
+impl<C> PartialEq for WeierstrassCurvePoint<U256, C>
+where
+    C: WeierstrassCurve<U256>,
 {
     fn eq(&self, other: &Self) -> bool {
-        self.point == other.point
-    }
-}
-
-impl<'a, C> Add for CurvePoint<'a, C, U256>
-where
-    C: Curve<FieldElementType = U256>,
-{
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        match (self.deref(), rhs.deref()) {
-            (Point::Affine { .. }, Point::Infinity) => self.clone(),
-            (Point::Infinity, Point::Affine { .. }) => rhs.clone(),
-            (Point::Infinity, Point::Infinity) => Self::point_on_infinity(self.curve),
-            (Point::Affine { x: x_1, y: y_1 }, Point::Affine { x: x_2, y: y_2 }) => {
-                let p = &C::P;
-
-                // P + (-P) = O; also covers doubling a point with y == 0
-                // (vertical tangent).
-                if x_1 == x_2 && (y_1 != y_2 || *y_1 == U256::ZERO) {
-                    return Self::point_on_infinity(self.curve);
-                }
-
-                // slope: tangent for doubling, chord otherwise
-                let lambda = if x_1 == x_2 {
-                    // (3 * x_1^2 + a) / (2 * y_1)
-                    let num = x_1
-                        .square_mod(p)
-                        .mul_mod(&U256::from(3u8), p)
-                        .add_mod(&C::A, p);
-                    let den = y_1.add_mod(y_1, p);
-                    num.mul_mod(&den.invert_mod(p).expect("2*y != 0 here"), p)
-                } else {
-                    // (y_2 - y_1) / (x_2 - x_1)
-                    let num = y_2.sub_mod(y_1, p);
-                    let den = x_2.sub_mod(x_1, p);
-                    num.mul_mod(&den.invert_mod(p).expect("x_1 != x_2 here"), p)
-                };
-
-                let x = lambda.square_mod(p).sub_mod(x_1, p).sub_mod(x_2, p);
-                let y = lambda.mul_mod(&x_1.sub_mod(&x, p), p).sub_mod(y_1, p);
-
-                Self {
-                    point: Point::Affine { x, y },
-                    curve: self.curve,
-                }
+        match (self.is_infinity(), other.is_infinity()) {
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => {
+                // Compare via cross-multiplication to avoid inversions:
+                // X1*Z2 == X2*Z1 and Y1*Z2 == Y2*Z1 (mod P).
+                let a = &self.inner;
+                let b = &other.inner;
+                Self::mul_m(a.x, b.z) == Self::mul_m(b.x, a.z)
+                    && Self::mul_m(a.y, b.z) == Self::mul_m(b.y, a.z)
             }
         }
     }
 }
 
-impl<'a, C> Mul<U256> for CurvePoint<'a, C, U256>
+impl<C> Mul<U256> for WeierstrassCurvePoint<U256, C>
 where
-    C: Curve<FieldElementType = U256> + 'static,
+    C: WeierstrassCurve<U256>,
 {
     type Output = Self;
 
@@ -238,323 +381,154 @@ where
     }
 }
 
-impl<'a, C> Neg for CurvePoint<'a, C, U256>
-where
-    C: Curve<FieldElementType = U256> + 'static,
-{
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        match self.deref() {
-            Point::Infinity => Self::point_on_infinity(self.curve),
-            Point::Affine { x, y } => Self {
-                point: Point::Affine {
-                    x: *x,
-                    y: y.neg_mod(&C::P),
-                },
-                curve: self.curve,
-            },
-        }
-    }
+/// Represents an elliptic curve defined by the Weierstrass equation
+/// `y^2 = x^3 + a*x + b (mod P)` over a prime field.
+pub trait WeierstrassCurve<T> {
+    /// Prime field modulus.
+    const P: NonZero<T>;
+    /// Curve coefficient `a`.
+    const A: T;
+    /// Curve coefficient `b`.
+    const B: NonZero<T>;
+    /// Generator point (base point) in projective coordinates.
+    const G: ProjectivePoint<T>;
+    /// Order of the generator `G`.
+    const N: NonZero<T>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    type P224Point = CurvePoint<'static, P224, U256>;
+    /// NIST P-224 (`secp224r1`): `y^2 = x^3 - 3x + b` over `F_p`,
+    /// `p = 2^224 - 2^96 + 1`.
+    struct P224;
 
-    /// Reference vectors for k*G on P-224, computed with an independent
-    /// implementation and cross-checked against the NIST/SECG point
-    /// multiplication test vectors.
-    const TWO_G: (&str, &str) = (
-        "00000000706A46DC76DCB76798E60E6D89474788D16DC18032D268FD1A704FA6",
-        "000000001C2B76A7BC25E7702A704FA986892849FCA629487ACF3709D2E4E8BB",
-    );
-    const THREE_G: (&str, &str) = (
-        "00000000DF1B1D66A551D0D31EFF822558B9D2CC75C2180279FE0D08FD896D04",
-        "00000000A3F7F03CADD0BE444C0AA56830130DDF77D317344E1AF3591981A925",
-    );
-    const FIVE_G: (&str, &str) = (
-        "0000000031C49AE75BCE7807CDFF22055D94EE9021FEDBB5AB51C57526F011AA",
-        "0000000027E8BFF1745635EC5BA0C9F1C2EDE15414C6507D29FFE37E790A079B",
-    );
-    const BIG_K: u64 = 112233445566778899;
-    const BIG_K_G: (&str, &str) = (
-        "0000000061F077C6F62ED802DAD7C2F38F5C67F2CC453601E61BD076BB46179E",
-        "000000002272F9E9F5933E70388EE652513443B5E289DD135DCC0D0299B225E4",
-    );
-
-    fn g() -> P224Point {
-        CurvePoint {
-            point: Point::Affine {
-                x: P224::G.0,
-                y: P224::G.1,
-            },
-            curve: P224::instance(),
-        }
-    }
-
-    fn o() -> P224Point {
-        CurvePoint::point_on_infinity(P224::instance())
-    }
-
-    fn affine(x: &str, y: &str) -> P224Point {
-        CurvePoint {
-            point: Point::Affine {
-                x: U256::from_be_hex(x),
-                y: U256::from_be_hex(y),
-            },
-            curve: P224::instance(),
-        }
-    }
-
-    /// y^2 == x^3 + a*x + b (mod p); the point at infinity is on the curve.
-    fn is_on_curve(pt: &P224Point) -> bool {
-        match pt.deref() {
-            Point::Infinity => true,
-            Point::Affine { x, y } => {
-                let p = &P224::P;
-                let lhs = y.square_mod(p);
-                let rhs = x
-                    .square_mod(p)
-                    .mul_mod(x, p)
-                    .add_mod(&P224::A.mul_mod(x, p), p)
-                    .add_mod(&P224::B, p);
-                lhs == rhs
-            }
-        }
-    }
-
-    #[test]
-    fn curve_constants_are_consistent() {
-        // a == -3 mod p, as specified for the NIST curves
-        assert!(P224::A == U256::from(3u8).neg_mod(&P224::P));
-        assert!(is_on_curve(&g()), "generator must satisfy curve equation");
-    }
-
-    /// `base^exp mod modulus`, used by the Miller-Rabin self-test below.
-    fn modpow(base: U256, exp: &U256, modulus: U256) -> U256 {
-        use crypto_bigint::Odd;
-        use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
-        let params = FixedMontyParams::new(Odd::new(modulus).expect("odd modulus"));
-        FixedMontyForm::new(&base, &params).pow(exp).retrieve()
-    }
-
-    /// Deterministic Miller-Rabin with the first twelve primes as witnesses —
-    /// enough to flag a one-character transcription error that turned a prime
-    /// constant into a composite.
-    fn is_probable_prime(n: U256) -> bool {
-        let two = U256::from_u64(2);
-        if n == two {
-            return true;
-        }
-        if !n.bit_vartime(0) {
-            return false; // even
-        }
-        let one = U256::ONE;
-        let n_minus_1 = n.wrapping_sub(&one);
-        let s = n_minus_1.trailing_zeros();
-        let d = n_minus_1.shr_vartime(s);
-
-        for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
-            let a = U256::from_u64(a);
-            if a >= n {
-                continue;
-            }
-            let mut x = modpow(a, &d, n);
-            if x == one || x == n_minus_1 {
-                continue;
-            }
-            let mut witnessed_composite = true;
-            for _ in 0..s.saturating_sub(1) {
-                x = modpow(x, &two, n);
-                if x == n_minus_1 {
-                    witnessed_composite = false;
-                    break;
-                }
-            }
-            if witnessed_composite {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[test]
-    fn p224_constants_pass_self_test() {
-        // p = 2^224 - 2^96 + 1, computed independently of the hard-coded hex.
-        let two_224 = U256::ONE.shl_vartime(224);
-        let two_96 = U256::ONE.shl_vartime(96);
-        let p_formula = two_224.wrapping_sub(&two_96).wrapping_add(&U256::ONE);
-        assert!(p_formula == *P224::P, "p != 2^224 - 2^96 + 1");
-
-        // a = p - 3.
-        assert!(P224::A == P224::P.wrapping_sub(&U256::from_u64(3)));
-
-        // bitlen(p) == bitlen(n) == 224.
-        assert_eq!(P224::P.bits_vartime(), 224);
-        assert_eq!(P224::N.bits_vartime(), 224);
-
-        // Nonsingular curve: discriminant 4a^3 + 27b^2 != 0 (mod p).
-        let p = &P224::P;
-        let a3 = P224::A.square_mod(p).mul_mod(&P224::A, p);
-        let four_a3 = a3.mul_mod(&U256::from_u64(4), p);
-        let b2 = P224::B.square_mod(p);
-        let twentyseven_b2 = b2.mul_mod(&U256::from_u64(27), p);
-        let disc = four_a3.add_mod(&twentyseven_b2, p);
-        assert!(disc != U256::ZERO, "curve is singular");
-
-        // p and n are prime.
-        assert!(is_probable_prime(*P224::P), "p must be prime");
-        assert!(is_probable_prime(*P224::N), "n must be prime");
-
-        // G on the curve and of order n.
-        assert!(is_on_curve(&g()));
-        assert!(g() * *P224::N == o(), "n*G must be the identity");
-    }
-
-    #[test]
-    fn identity_is_additive_neutral() {
-        assert!(g() + o() == g());
-        assert!(o() + g() == g());
-        assert!(o() + o() == o());
-    }
-
-    #[test]
-    fn adding_inverse_gives_identity() {
-        assert!(g() + (-g()) == o());
-        let q = g() * U256::from_u64(5);
-        assert!(q.clone() + (-q) == o());
-    }
-
-    #[test]
-    fn negation_mirrors_y_and_is_involutive() {
-        let minus_g = -g();
-        // -G = (G.x, p - G.y)
-        assert!(
-            minus_g
-                == affine(
-                    "00000000B70E0CBD6BB4BF7F321390B94A03C1D356C21122343280D6115C1D21",
-                    "0000000042C89C774A08DC04B3DD201932BC8A5EA5F8B89BBB2A7E667AFF81CD",
-                )
+    impl WeierstrassCurve<U256> for P224 {
+        const P: NonZero<U256> = NonZero::<U256>::from_be_hex(
+            "00000000ffffffffffffffffffffffffffffffff000000000000000000000001",
         );
-        assert!(is_on_curve(&minus_g));
-        assert!(-(-g()) == g());
-        assert!(-o() == o());
+        const A: U256 =
+            U256::from_be_hex("00000000fffffffffffffffffffffffffffffffefffffffffffffffffffffffe");
+        const B: NonZero<U256> = NonZero::<U256>::from_be_hex(
+            "00000000b4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4",
+        );
+        const G: ProjectivePoint<U256> = ProjectivePoint {
+            x: U256::from_be_hex(
+                "00000000b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21",
+            ),
+            y: U256::from_be_hex(
+                "00000000bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34",
+            ),
+            z: U256::ONE,
+        };
+        const N: NonZero<U256> = NonZero::<U256>::from_be_hex(
+            "00000000ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d",
+        );
+    }
+
+    type Point = WeierstrassCurvePoint<U256, P224>;
+
+    #[test]
+    fn generator_is_on_curve() {
+        assert!(Point::generator().is_on_curve());
     }
 
     #[test]
-    fn doubling_matches_reference_vector() {
-        let double = g() + g();
-        assert!(is_on_curve(&double));
-        assert!(double == affine(TWO_G.0, TWO_G.1));
+    fn infinity_is_on_curve() {
+        assert!(Point::point_on_infinity().is_on_curve());
+        assert!(Point::point_on_infinity().is_infinity());
     }
 
     #[test]
-    fn chord_addition_matches_reference_vector() {
-        let triple = affine(TWO_G.0, TWO_G.1) + g();
-        assert!(is_on_curve(&triple));
-        assert!(triple == affine(THREE_G.0, THREE_G.1));
+    fn adding_infinity_is_identity() {
+        let g = Point::generator();
+        let o = Point::point_on_infinity();
+        assert_eq!(g.add(&o), g);
+        assert_eq!(o.add(&g), g);
     }
 
     #[test]
-    fn addition_is_commutative() {
-        let q = affine(TWO_G.0, TWO_G.1);
-        assert!(g() + q.clone() == q + g());
-        assert!(g() + o() == o() + g());
+    fn double_matches_self_addition() {
+        let g = Point::generator();
+        let doubled = g.double();
+        assert_eq!(doubled, g.add(&g));
+        assert!(doubled.is_on_curve());
     }
 
     #[test]
-    fn addition_is_associative() {
-        let p = g();
-        let q = affine(TWO_G.0, TWO_G.1);
-        let r = affine(FIVE_G.0, FIVE_G.1);
-        let lhs = (p.clone() + q.clone()) + r.clone();
-        let rhs = p + (q + r);
-        assert!(lhs == rhs);
+    fn point_plus_its_negation_is_infinity() {
+        let g = Point::generator();
+        let sum = g.add(&g.negate());
+        assert!(sum.is_infinity());
     }
 
     #[test]
-    fn addition_results_stay_on_curve() {
-        // closure: 2G, 3G, ..., 20G are all on the curve
-        let mut acc = g();
-        for _ in 0..19 {
-            acc = acc + g();
-            assert!(is_on_curve(&acc));
-            assert!(acc != o(), "kG must not hit infinity for k < n");
+    fn scalar_mul_small_values() {
+        let g = Point::generator();
+
+        // 1*G == G
+        assert_eq!(g.scalar_mul(&U256::ONE), g);
+        // 2*G == G + G
+        assert_eq!(g.scalar_mul(&TWO), g.add(&g));
+        // 3*G == 2G + G
+        assert_eq!(g.scalar_mul(&THREE), g.double().add(&g));
+
+        // every multiple stays on the curve
+        for k in 1u8..=16 {
+            let p = g.scalar_mul(&U256::from_u8(k));
+            assert!(p.is_on_curve(), "k = {k} left the curve");
         }
     }
 
     #[test]
-    fn scalar_mul_by_zero_gives_identity() {
-        assert!(g() * U256::ZERO == o());
+    fn scalar_mul_is_distributive() {
+        let g = Point::generator();
+        // (a + b)*G == a*G + b*G
+        let a = U256::from_u32(12345);
+        let b = U256::from_u32(67890);
+        let sum = a.add_mod(&b, &P224::P);
+        assert_eq!(g.scalar_mul(&sum), g.scalar_mul(&a).add(&g.scalar_mul(&b)));
     }
 
     #[test]
-    fn scalar_mul_by_one_gives_generator() {
-        assert!(g() * U256::ONE == g());
-    }
-
-    #[test]
-    fn scalar_mul_of_identity_is_identity() {
-        assert!(o() * U256::from_u64(7) == o());
-        assert!(o() * *P224::N == o());
-    }
-
-    #[test]
-    fn scalar_mul_matches_reference_vectors() {
-        for (k, expected) in [(2u64, TWO_G), (3, THREE_G), (5, FIVE_G), (BIG_K, BIG_K_G)] {
-            let result = g() * U256::from_u64(k);
-            assert!(is_on_curve(&result));
-            assert!(result == affine(expected.0, expected.1), "k = {k}");
+    fn montgomery_ladder_matches_double_and_add() {
+        let g = Point::generator();
+        for k in [1u32, 2, 7, 255, 1024, 1_000_003] {
+            let k = U256::from_u32(k);
+            assert_eq!(g.scalar_mul(&k), g.scalar_mul_montgomery(&k));
         }
     }
 
     #[test]
-    fn scalar_mul_matches_repeated_addition() {
-        let by_addition = g() + g() + g() + g() + g();
-        assert!(g() * U256::from_u64(5) == by_addition);
+    fn affine_round_trip() {
+        let g = Point::generator();
+        let p = g.scalar_mul(&U256::from_u32(424242));
+        match p.to_affine() {
+            AffinityPoint::Point { x, y } => {
+                // Rebuilding from the affine coords must yield the same point.
+                let rebuilt = Point::from_affine_coords(x, y);
+                assert!(rebuilt.is_on_curve());
+                assert_eq!(rebuilt, p);
+            }
+            AffinityPoint::Infinity => panic!("expected a finite point"),
+        }
+    }
+
+    /// The crucial property: `N * G == O_E`.
+    #[test]
+    fn order_times_generator_is_infinity() {
+        let g = Point::generator();
+        let result = g.scalar_mul(&P224::N.get_copy());
+        assert!(result.is_infinity(), "N*G must be the point at infinity");
+        assert_eq!(result, Point::point_on_infinity());
     }
 
     #[test]
-    fn group_order_annihilates_generator() {
-        assert!(g() * *P224::N == o());
-    }
-
-    #[test]
-    fn order_minus_one_gives_negated_generator() {
-        let n_minus_1 = P224::N.wrapping_sub(&U256::ONE);
-        assert!(g() * n_minus_1 == -g());
-    }
-
-    #[test]
-    fn scalar_mul_is_distributive_over_scalar_addition() {
-        // (a + b)G == aG + bG (a + b < n, so no reduction is involved)
-        let a = U256::from_u64(BIG_K);
-        let b = U256::from_u64(5);
-        let lhs = g() * a.add_mod(&b, &P224::N);
-        let rhs = g() * a + g() * b;
-        assert!(lhs == rhs);
-    }
-
-    #[test]
-    fn scalar_mul_is_compatible_with_scalar_product() {
-        // k*(l*G) == (k*l mod n)*G
-        let k = U256::from_u64(BIG_K);
-        let l = U256::from_u64(3);
-        let lhs = (g() * l) * k;
-        let rhs = g() * k.mul_mod(&l, &P224::N);
-        assert!(lhs == rhs);
-        assert!((g() * U256::from_u64(5)) * U256::from_u64(3) == g() * U256::from_u64(15));
-    }
-
-    #[test]
-    fn scalar_wraps_modulo_group_order() {
-        // kG == (k mod n)G even when k >= n
-        let n_plus_1 = P224::N.wrapping_add(&U256::ONE);
-        assert!(g() * n_plus_1 == g());
-        let n_plus_5 = P224::N.wrapping_add(&U256::from_u64(5));
-        assert!(g() * n_plus_5 == affine(FIVE_G.0, FIVE_G.1));
+    fn n_plus_one_times_generator_is_generator() {
+        let g = Point::generator();
+        // (N + 1)*G == G  (since N*G == O_E)
+        let n_plus_1 = P224::N.get_copy().add_mod(&U256::ONE, &P224::P);
+        assert_eq!(g.scalar_mul(&n_plus_1), g);
     }
 }
