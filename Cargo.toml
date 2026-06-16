@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10.3"
 const-hex = "1.19.1"
 crypto-bigint = { version = "0.7.3", features = ["rand_core", "zeroize"] }
 hmac = "0.13.0"
