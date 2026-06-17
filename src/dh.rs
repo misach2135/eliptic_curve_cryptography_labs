@@ -7,7 +7,10 @@
 
 use crypto_bigint::U256;
 
-use crate::ec::{AffinityPoint, WeierstrassCurve, WeierstrassCurvePoint, random_scalar};
+use crate::ec::{
+    curve::{WeierstrassCurve, random_scalar},
+    point::{AffinityPoint, WeierstrassCurvePoint},
+};
 
 /// A point on the working curve `C`, used here as a public key.
 pub type PublicKey<C> = WeierstrassCurvePoint<U256, C>;
@@ -51,12 +54,12 @@ impl<C: WeierstrassCurve<U256>> Ecdh<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ec::NistP256;
+    use crate::ec::curve::P224;
 
     #[test]
     fn test_ecdh_key_exchange() {
-        let alice = Ecdh::<NistP256>::generate();
-        let bob = Ecdh::<NistP256>::generate();
+        let alice = Ecdh::<P224>::generate();
+        let bob = Ecdh::<P224>::generate();
 
         let secret_a = alice
             .compute_shared_secret(&bob.public_key())
@@ -71,9 +74,9 @@ mod tests {
 
     #[test]
     fn distinct_pairs_yield_distinct_secrets() {
-        let alice = Ecdh::<NistP256>::generate();
-        let bob = Ecdh::<NistP256>::generate();
-        let eve = Ecdh::<NistP256>::generate();
+        let alice = Ecdh::<P224>::generate();
+        let bob = Ecdh::<P224>::generate();
+        let eve = Ecdh::<P224>::generate();
 
         let with_bob = alice.compute_shared_secret(&bob.public_key()).unwrap();
         let with_eve = alice.compute_shared_secret(&eve.public_key()).unwrap();
@@ -84,7 +87,7 @@ mod tests {
 
     #[test]
     fn public_keys_are_on_curve() {
-        let alice = Ecdh::<NistP256>::generate();
+        let alice = Ecdh::<P224>::generate();
         assert!(alice.public_key().is_on_curve());
         assert!(!alice.public_key().is_infinity());
     }

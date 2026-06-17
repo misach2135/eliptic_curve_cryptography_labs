@@ -1,4 +1,4 @@
-//! Directed encryption on elliptic curves (a simplified ECIES).
+//! Directed encryption on elliptic curves
 //!
 //! Alice encrypts a message for Bob knowing only his public key `Q_B`:
 //!
@@ -16,10 +16,9 @@ use crypto_bigint::U256;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 
-use crate::ec::{AffinityPoint, WeierstrassCurve, WeierstrassCurvePoint, random_scalar};
-
-/// A public key is a point on the working curve `C`.
-pub type PublicKey<C> = WeierstrassCurvePoint<U256, C>;
+use crate::ec::curve::{WeierstrassCurve, random_scalar};
+use crate::ec::point::AffinityPoint;
+use crate::point_type;
 
 /// AES-256 key length in bytes; also the SHA-256 output length, so the XOR
 /// key-wrap operates over equal-length buffers.
@@ -30,7 +29,7 @@ const NONCE_LEN: usize = 12;
 /// The ciphertext envelope `Env = (Q_A, C_k, nonce, C_M)`.
 pub struct Envelope<C: WeierstrassCurve<U256>> {
     /// Alice's ephemeral public key `Q_A = e_A*P`.
-    pub ephemeral_public_key: PublicKey<C>,
+    pub ephemeral_public_key: point_type!(U256, C),
     /// Wrapped symmetric key `C_k = k XOR SHA256(S_x)`.
     pub wrapped_key: [u8; SYM_KEY_LEN],
     /// AES-GCM nonce used to encrypt the message.
@@ -49,7 +48,9 @@ pub enum DirectedError {
 }
 
 /// Derives `KEK = SHA256(S_x)` from a shared point, or `None` if it is infinity.
-fn derive_kek<C: WeierstrassCurve<U256>>(shared: &PublicKey<C>) -> Option<[u8; SYM_KEY_LEN]> {
+fn derive_kek<C: WeierstrassCurve<U256>>(
+    shared: &point_type!(U256, C),
+) -> Option<[u8; SYM_KEY_LEN]> {
     match shared.to_affine() {
         AffinityPoint::Point { x, .. } => {
             let digest = Sha256::digest(x.to_be_bytes().as_ref());
@@ -73,7 +74,7 @@ fn xor_wrap(a: &[u8; SYM_KEY_LEN], b: &[u8; SYM_KEY_LEN]) -> [u8; SYM_KEY_LEN] {
 /// Encrypts `message` for the holder of `bob_public_key`.
 pub fn encrypt_directed<C: WeierstrassCurve<U256>>(
     message: &[u8],
-    bob_public_key: &PublicKey<C>,
+    bob_public_key: &point_type!(U256, C),
 ) -> Result<Envelope<C>, DirectedError> {
     let mut rng = rand::rng();
 
@@ -91,7 +92,7 @@ pub fn encrypt_directed<C: WeierstrassCurve<U256>>(
 
     // 3. Ephemeral key pair `(e_A, Q_A = e_A*P)`.
     let ephemeral_secret = random_scalar::<C>();
-    let ephemeral_public_key = PublicKey::<C>::generator().scalar_mul(&ephemeral_secret);
+    let ephemeral_public_key = <point_type!(U256, C)>::generator().scalar_mul(&ephemeral_secret);
 
     // 4-6. Shared point `S = e_A*Q_B`, then wrap `k` with `KEK = SHA256(S_x)`.
     let shared = bob_public_key.scalar_mul(&ephemeral_secret);
@@ -130,13 +131,14 @@ pub fn decrypt_directed<C: WeierstrassCurve<U256>>(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    use crate::ec::NistP256;
+    use crate::ec::curve::P224;
 
     /// Generates a `(private, public)` key pair on the working curve.
-    fn keypair() -> (U256, PublicKey<NistP256>) {
-        let d = random_scalar::<NistP256>();
-        let q = PublicKey::<NistP256>::generator().scalar_mul(&d);
+    fn keypair() -> (U256, point_type!(U256, P224)) {
+        let d = random_scalar::<P224>();
+        let q = <point_type!(U256, P224)>::generator().scalar_mul(&d);
         (d, q)
     }
 
@@ -145,8 +147,8 @@ mod tests {
         let (bob_priv, bob_pub) = keypair();
         let message = b"Meet me at the docks at midnight.";
 
-        let envelope = encrypt_directed::<NistP256>(message, &bob_pub).unwrap();
-        let recovered = decrypt_directed::<NistP256>(&envelope, &bob_priv).unwrap();
+        let envelope = encrypt_directed::<P224>(message, &bob_pub).unwrap();
+        let recovered = decrypt_directed::<P224>(&envelope, &bob_priv).unwrap();
 
         assert_eq!(recovered, message);
     }
@@ -154,8 +156,8 @@ mod tests {
     #[test]
     fn empty_message_roundtrips() {
         let (bob_priv, bob_pub) = keypair();
-        let envelope = encrypt_directed::<NistP256>(b"", &bob_pub).unwrap();
-        let recovered = decrypt_directed::<NistP256>(&envelope, &bob_priv).unwrap();
+        let envelope = encrypt_directed::<P224>(b"", &bob_pub).unwrap();
+        let recovered = decrypt_directed::<P224>(&envelope, &bob_priv).unwrap();
         assert!(recovered.is_empty());
     }
 
@@ -164,20 +166,20 @@ mod tests {
         let (_bob_priv, bob_pub) = keypair();
         let (eve_priv, _eve_pub) = keypair();
 
-        let envelope = encrypt_directed::<NistP256>(b"secret", &bob_pub).unwrap();
+        let envelope = encrypt_directed::<P224>(b"secret", &bob_pub).unwrap();
         // Eve's key yields a different shared secret => GCM tag check fails.
-        let result = decrypt_directed::<NistP256>(&envelope, &eve_priv);
+        let result = decrypt_directed::<P224>(&envelope, &eve_priv);
         assert_eq!(result, Err(DirectedError::Aead));
     }
 
     #[test]
     fn tampered_ciphertext_fails() {
         let (bob_priv, bob_pub) = keypair();
-        let mut envelope = encrypt_directed::<NistP256>(b"integrity", &bob_pub).unwrap();
+        let mut envelope = encrypt_directed::<P224>(b"integrity", &bob_pub).unwrap();
 
         // Flip a bit in the ciphertext; GCM authentication must reject it.
         envelope.ciphertext[0] ^= 0x01;
-        let result = decrypt_directed::<NistP256>(&envelope, &bob_priv);
+        let result = decrypt_directed::<P224>(&envelope, &bob_priv);
         assert_eq!(result, Err(DirectedError::Aead));
     }
 }

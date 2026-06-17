@@ -1,10 +1,23 @@
+use core::fmt;
 use std::{
-    fmt,
     marker::PhantomData,
     ops::{Mul, Neg},
 };
 
-use crypto_bigint::{ConstOne, ConstZero, NonZero, RandomMod, U256};
+use crypto_bigint::{ConstOne, ConstZero, U256};
+
+use crate::ec::curve::WeierstrassCurve;
+
+#[macro_export]
+macro_rules! point_type {
+    ($scalar:ty, $curve:ty) => { $crate::ec::point::WeierstrassCurvePoint<$scalar, $curve> };
+}
+
+// Small integer literals reused by the projective formulas.
+const TWO: U256 = U256::from_u8(2);
+const THREE: U256 = U256::from_u8(3);
+const FOUR: U256 = U256::from_u8(4);
+const EIGHT: U256 = U256::from_u8(8);
 
 // Point in affine form
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +70,6 @@ pub struct WeierstrassCurvePoint<T, C> {
     _curve: PhantomData<C>,
 }
 
-// Manual `Clone`/`Copy`/`Debug` so the curve marker `C` is not forced to
-// implement those traits itself (`PhantomData<C>` is always `Copy`).
 impl<T: Clone, C> Clone for WeierstrassCurvePoint<T, C> {
     fn clone(&self) -> Self {
         Self {
@@ -103,12 +114,6 @@ where
         }
     }
 }
-
-// Small integer literals reused by the projective formulas.
-const TWO: U256 = U256::from_u8(2);
-const THREE: U256 = U256::from_u8(3);
-const FOUR: U256 = U256::from_u8(4);
-const EIGHT: U256 = U256::from_u8(8);
 
 impl<C> WeierstrassCurvePoint<U256, C>
 where
@@ -381,96 +386,13 @@ where
     }
 }
 
-/// Represents an elliptic curve defined by the Weierstrass equation
-/// `y^2 = x^3 + a*x + b (mod P)` over a prime field.
-pub trait WeierstrassCurve<T> {
-    /// Prime field modulus.
-    const P: NonZero<T>;
-    /// Curve coefficient `a`.
-    const A: T;
-    /// Curve coefficient `b`.
-    const B: NonZero<T>;
-    /// Generator point (base point) in projective coordinates.
-    const G: ProjectivePoint<T>;
-    /// Order of the generator `G`.
-    const N: NonZero<T>;
-}
-
-/// NIST P-256 (`secp256r1`): `y^2 = x^3 - 3x + b` over `F_p`,
-/// `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
-///
-/// Used as the default working curve for the ECDH, directed-encryption and
-/// ECDSA primitives in the sibling modules.
-pub struct NistP256;
-
-impl WeierstrassCurve<U256> for NistP256 {
-    const P: NonZero<U256> = NonZero::<U256>::from_be_hex(
-        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
-    );
-    const A: U256 =
-        U256::from_be_hex("ffffffff00000001000000000000000000000000fffffffffffffffffffffffc");
-    const B: NonZero<U256> = NonZero::<U256>::from_be_hex(
-        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
-    );
-    const G: ProjectivePoint<U256> = ProjectivePoint {
-        x: U256::from_be_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
-        y: U256::from_be_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
-        z: U256::ONE,
-    };
-    const N: NonZero<U256> = NonZero::<U256>::from_be_hex(
-        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
-    );
-}
-
-/// Draws a cryptographically secure random scalar `d` uniformly from
-/// `{2, ..., n-1}`, where `n` is the order of the curve generator.
-///
-/// This is the building block for every private-key / ephemeral-key generation
-/// in the cryptographic schemes built on top of this module.
-pub fn random_scalar<C: WeierstrassCurve<U256>>() -> U256 {
-    let mut rng = rand::rng();
-    loop {
-        // `random_mod_vartime` returns a value in `[0, n)`; reject `0` and `1`
-        // so the result lands in `{2, ..., n-1}`.
-        let d = U256::random_mod_vartime(&mut rng, &C::N);
-        if d > U256::ONE {
-            return d;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::ec::curve::P224;
+
     use super::*;
 
-    /// NIST P-224 (`secp224r1`): `y^2 = x^3 - 3x + b` over `F_p`,
-    /// `p = 2^224 - 2^96 + 1`.
-    struct P224;
-
-    impl WeierstrassCurve<U256> for P224 {
-        const P: NonZero<U256> = NonZero::<U256>::from_be_hex(
-            "00000000ffffffffffffffffffffffffffffffff000000000000000000000001",
-        );
-        const A: U256 =
-            U256::from_be_hex("00000000fffffffffffffffffffffffffffffffefffffffffffffffffffffffe");
-        const B: NonZero<U256> = NonZero::<U256>::from_be_hex(
-            "00000000b4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4",
-        );
-        const G: ProjectivePoint<U256> = ProjectivePoint {
-            x: U256::from_be_hex(
-                "00000000b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21",
-            ),
-            y: U256::from_be_hex(
-                "00000000bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34",
-            ),
-            z: U256::ONE,
-        };
-        const N: NonZero<U256> = NonZero::<U256>::from_be_hex(
-            "00000000ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d",
-        );
-    }
-
-    type Point = WeierstrassCurvePoint<U256, P224>;
+    type Point = point_type!(U256, P224);
 
     #[test]
     fn generator_is_on_curve() {
