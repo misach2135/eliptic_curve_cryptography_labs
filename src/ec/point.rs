@@ -382,7 +382,7 @@ where
     type Output = Self;
 
     fn mul(self, k: U256) -> Self::Output {
-        self.scalar_mul(&k)
+        self.scalar_mul_montgomery(&k)
     }
 }
 
